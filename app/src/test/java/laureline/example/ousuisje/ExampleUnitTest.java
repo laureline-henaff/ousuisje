@@ -1,4 +1,4 @@
-package laureline.example.geoloc;
+package laureline.example.ousuisje;
 
 import org.junit.Test;
 
