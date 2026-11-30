@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Geoloc</string>
+    <string name="app_name">ousuisje</string>
 
     <string name="txtSourceChoisie">Source choisie :</string>
     <string name="txtLatitude">Latitude :</string>
