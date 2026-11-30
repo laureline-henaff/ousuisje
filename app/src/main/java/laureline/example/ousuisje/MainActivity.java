@@ -1,4 +1,4 @@
-package laureline.example.geoloc;
+package laureline.example.ousuisje;
 
 import android.support.v7.app.AppCompatActivity;
 import android.os.Bundle;

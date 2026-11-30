@@ -48,7 +48,7 @@ En ligne de commande :
 
 ```
 app/src/main/
-├── java/laureline/example/geoloc/MainActivity.java   # toute la logique de l'appli
+├── java/laureline/example/ousuisje/MainActivity.java # toute la logique de l'appli
 ├── res/layout/activity_main.xml                      # interface (boutons + champs)
 ├── res/values/strings.xml                            # libellés
 └── AndroidManifest.xml                               # permissions et activité
