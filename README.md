@@ -58,7 +58,7 @@ app/src/main/
 
 Le workflow `.github/workflows/migration-java.yml` vérifie chaque lundi si une nouvelle version de Java (JDK Eclipse Temurin) est sortie :
 
-- **version majeure** : une version LTS à la fois (11, 17, 21…), avec mise à jour de `sourceCompatibility` / `targetCompatibility`, de `.java-version` et de ce README. Si l'application ne compile plus, le bot monte aussi le plugin Android et Gradle à leur dernière version stable ;
+- **version majeure** : une version LTS à la fois (11, 17, 21…), avec mise à jour de `sourceCompatibility` / `targetCompatibility`, de `.java-version` et de ce README. Si l'application ne compile plus, le bot monte aussi le plugin Android et Gradle à leur dernière version stable et passe d'`android.support` à AndroidX, avec les versions les plus récentes qui acceptent le `minSdk` de l'application (jamais relevé) ;
 - **correctif** : mise à jour de `.java-version`.
 
 Le bot lance `./gradlew assembleDebug testDebugUnitTest`. Si tout passe, il fusionne sa pull request et cherche aussitôt la version suivante ; sinon, il laisse la pull request en brouillon et refait l'essai quand une nouvelle version du plugin Android ou de Gradle sort. Il peut aussi être lancé à la main depuis l'onglet **Actions**.

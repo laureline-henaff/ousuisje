@@ -11,7 +11,11 @@ name: Migration Java
 # - Si l'application ne compile pas avec la nouvelle version de Java, le bot monte
 #   aussi le plugin Android (AGP) et Gradle à leur dernière version stable, avec les
 #   adaptations connues (namespace dans build.gradle au lieu de l'attribut package
-#   du manifeste, layout.buildDirectory…), puis recompile.
+#   du manifeste, layout.buildDirectory…), puis recompile. À partir du plugin
+#   Android 8, il passe aussi des bibliothèques android.support à AndroidX
+#   (.github/migration-java/androidx.sh) : versions les plus récentes qui acceptent
+#   le minSdk de l'application, qui n'est jamais relevé, et compileSdk relevé si une
+#   bibliothèque l'exige, à la compilation comme dans les métadonnées des AAR.
 # - Version mineure (correctif, par exemple 17.0.20 -> 17.0.21) : seul .java-version
 #   change, puis la compilation et les tests repassent sur le nouveau JDK.
 # - Compilation et tests réussis (VERIFICATION) : la PR est fusionnée aussitôt
@@ -20,9 +24,9 @@ name: Migration Java
 #   l'extrait du journal, pour finir la migration à la main. En attendant, les
 #   correctifs de la version actuelle restent proposés.
 # - Tant que la branche migration/java-<version> existe, rien n'est relancé pour
-#   cette version. Exception : si la PR en brouillon n'a que des commits du bot et
-#   qu'une nouvelle version du plugin Android ou de Gradle est sortie depuis, le bot
-#   la ferme et retente la migration avec ces nouvelles versions.
+#   cette version. Exception : si le dernier commit de la PR en brouillon vient du
+#   bot et qu'une nouvelle version du plugin Android ou de Gradle est sortie depuis,
+#   ou que REVISION a changé, le bot la ferme et retente la migration.
 #
 # Pas de recette OpenRewrite UpgradeToJavaN ici : elles introduisent des API
 # récentes du JDK (List.getFirst(), IO.println…) absentes des versions d'Android
@@ -55,6 +59,9 @@ env:
   LTS_SEULEMENT: 'true'
   # Workflow à lancer sur la branche principale après une fusion (vide : aucun).
   APRES_FUSION: ''
+  # Révision du bot, notée dans ses commits : l'augmenter quand ce workflow change
+  # fait réessayer les migrations restées en brouillon.
+  REVISION: '2'
 
 defaults:
   run:
@@ -124,7 +131,7 @@ jobs:
           plus_recent() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ] && echo "$1" || echo "$2"; }
           agp_vise=$(plus_recent "$agp_dernier" "$agp")
           gradle_vise=$(plus_recent "$gradle_dernier" "$gradle")
-          outillage_vise="plugin Android $agp_vise, Gradle $gradle_vise"
+          outillage_vise="plugin Android $agp_vise, Gradle $gradle_vise, bot $REVISION"
 
           api=https://api.adoptium.net/v3
           # Dernière version publiée (majeure.mineure.correctif) pour une version majeure.
@@ -253,7 +260,7 @@ jobs:
           git commit -q -F - <<EOF
           Met à jour Java de $ACTUELLE à $CIBLE
 
-          Outillage : plugin Android $AGP, Gradle $GRADLE
+          Outillage : plugin Android $AGP, Gradle $GRADLE, bot $REVISION
           EOF
           git show --stat --format='%s' HEAD
 
@@ -332,11 +339,19 @@ jobs:
               -e 's/rootProject\.buildDir/rootProject.layout.buildDirectory/g' "$f"
           done
 
+          # Plugin Android 8 et plus : les bibliothèques android.support ne passent plus
+          # (namespaces en double), passage à AndroidX.
+          titre="Met à jour le plugin Android de $AGP à $AGP_VISE et Gradle de $GRADLE à $GRADLE_VISE"
+          if [ "${AGP_VISE%%.*}" -ge 8 ]; then
+            bash .github/migration-java/androidx.sh
+            [ -s "$RUNNER_TEMP/androidx.md" ] && titre="$titre, passe à AndroidX"
+          fi
+
           git add -A
           git commit -q -F - <<EOF
-          Met à jour le plugin Android de $AGP à $AGP_VISE et Gradle de $GRADLE à $GRADLE_VISE
+          $titre
 
-          Outillage : plugin Android $AGP_VISE, Gradle $GRADLE_VISE
+          Outillage : plugin Android $AGP_VISE, Gradle $GRADLE_VISE, bot $REVISION
           EOF
           git show --stat --format='%s' HEAD
 
@@ -344,15 +359,36 @@ jobs:
         id: verif_outillage
         if: steps.outillage.outcome == 'success'
         continue-on-error: true
+        env:
+          AGP_VISE: ${{ steps.version.outputs.agp_vise }}
+          GRADLE_VISE: ${{ steps.version.outputs.gradle_vise }}
         run: |
-          if ! $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"; then
-            if grep -qE 'Could not (resolve|download|GET|HEAD)|Connection reset|Read timed out|Connect timed out|Downloading .* failed' "$RUNNER_TEMP/verif.log"; then
+          # Jusqu'à 4 essais : un échec réseau, ou une bibliothèque (même indirecte) qui
+          # exige un compileSdk plus récent, relance la vérification.
+          for essai in 1 2 3 4; do
+            if $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"; then
+              exit 0
+            fi
+            requis=$(grep -oE 'compile against version [0-9]+ or later' "$RUNNER_TEMP/verif.log" \
+              | grep -oE '[0-9]+' | sort -n | tail -n 1 || true)
+            actuel=$(cat "$MODULE"/build.gradle* | grep -oE 'compileSdk(Version)?[ =(]*[0-9]+' | grep -oE '[0-9]+$' | head -n 1 || true)
+            if [ -n "$requis" ] && [ -n "$actuel" ] && [ "$requis" -gt "$actuel" ]; then
+              echo "::warning::Une bibliothèque exige compileSdk $requis : passage de $actuel à $requis."
+              sed -i -E "s/(compileSdk(Version)?[ =(]*)$actuel\b/\1$requis/" "$MODULE"/build.gradle*
+              echo "  - \`compileSdk\` de $actuel à $requis, exigé par une dépendance à la compilation" >> "$RUNNER_TEMP/compilesdk.md"
+              git commit -q -a -F - <<EOF
+          Monte compileSdk de $actuel à $requis
+
+          Outillage : plugin Android $AGP_VISE, Gradle $GRADLE_VISE, bot $REVISION
+          EOF
+            elif grep -qE 'Could not (resolve|download|GET|HEAD)|Connection reset|Read timed out|Connect timed out|Downloading .* failed' "$RUNNER_TEMP/verif.log" \
+                && [ "$essai" = 1 ]; then
               echo "::warning::Échec réseau probable pendant la vérification : nouvelle tentative."
-              $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"
             else
               exit 1
             fi
-          fi
+          done
+          exit 1
 
       - name: Ouverture de la pull request
         id: pr
@@ -386,6 +422,10 @@ jobs:
                 echo
                 echo "L'application ne compilait pas avec Java $MAJEURE_CIBLE, le plugin Android $AGP et Gradle $GRADLE :"
                 echo "le bot a monté le plugin Android à $AGP_VISE et Gradle à $GRADLE_VISE."
+                if [ -s "$RUNNER_TEMP/androidx.md" ] || [ -s "$RUNNER_TEMP/compilesdk.md" ]; then
+                  echo
+                  cat "$RUNNER_TEMP/androidx.md" "$RUNNER_TEMP/compilesdk.md" 2> /dev/null || true
+                fi
               fi
             else
               echo "Migration automatique (correctif) de Java $ACTUELLE vers Java $CIBLE (Eclipse Temurin) : seul \`.java-version\` change."
@@ -423,6 +463,9 @@ jobs:
             fi
             if [ "$OUTILLAGE" = success ]; then
               echo "- Une version d'Android Studio qui accepte le plugin Android $AGP_VISE."
+              if [ -s "$RUNNER_TEMP/androidx.md" ]; then
+                echo "- Chaque écran de l'application après le passage à AndroidX, sur le plus ancien Android visé par \`minSdk\`."
+              fi
             fi
             echo
             echo "[Journal de la migration]($JOURNAL)"
