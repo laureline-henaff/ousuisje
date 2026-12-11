@@ -1,6 +1,6 @@
 package laureline.example.ousuisje;
 
-import android.support.v7.app.AppCompatActivity;
+import androidx.appcompat.app.AppCompatActivity;
 import android.os.Bundle;
 
 // étape 1 : initialisations
