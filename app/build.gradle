@@ -3,6 +3,7 @@ plugins {
 }
 
 android {
+    namespace 'laureline.example.ousuisje'
     compileSdk 32
 
     defaultConfig {
