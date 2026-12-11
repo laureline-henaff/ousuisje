@@ -18,7 +18,7 @@ Chaque bouton ne s'active qu'une fois l'étape précédente terminée. Des messa
 
 | Élément | Valeur |
 |---|---|
-| Langage | Java 8 |
+| Langage | Java 11 |
 | Build | Gradle (plugin Android) |
 | SDK minimum | 21 (Android 5.0) |
 | SDK cible / compilation | 32 |
