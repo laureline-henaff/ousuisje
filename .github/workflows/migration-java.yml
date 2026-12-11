@@ -1,0 +1,465 @@
+name: Migration Java
+
+# Vérifie chaque lundi si une nouvelle version de Java (JDK Eclipse Temurin) est
+# sortie. Si oui : met l'application Android à jour, compile, lance les tests et
+# ouvre une pull request.
+#
+# - Version majeure (8 -> 11 -> 17 -> 21…) : une version LTS à la fois. Le bot
+#   change sourceCompatibility et targetCompatibility dans MODULE/build.gradle, le
+#   JDK fixé dans .java-version et le README. Chaque étape vise le dernier correctif
+#   de la version (par exemple 17.0.21).
+# - Si l'application ne compile pas avec la nouvelle version de Java, le bot monte
+#   aussi le plugin Android (AGP) et Gradle à leur dernière version stable, avec les
+#   adaptations connues (namespace dans build.gradle au lieu de l'attribut package
+#   du manifeste, layout.buildDirectory…), puis recompile.
+# - Version mineure (correctif, par exemple 17.0.20 -> 17.0.21) : seul .java-version
+#   change, puis la compilation et les tests repassent sur le nouveau JDK.
+# - Compilation et tests réussis (VERIFICATION) : la PR est fusionnée aussitôt
+#   (squash), puis le workflow se relance pour proposer la version suivante.
+# - Compilation ou tests en échec : la PR reste ouverte en brouillon, avec
+#   l'extrait du journal, pour finir la migration à la main. En attendant, les
+#   correctifs de la version actuelle restent proposés.
+# - Tant que la branche migration/java-<version> existe, rien n'est relancé pour
+#   cette version. Exception : si la PR en brouillon n'a que des commits du bot et
+#   qu'une nouvelle version du plugin Android ou de Gradle est sortie depuis, le bot
+#   la ferme et retente la migration avec ces nouvelles versions.
+#
+# Pas de recette OpenRewrite UpgradeToJavaN ici : elles introduisent des API
+# récentes du JDK (List.getFirst(), IO.println…) absentes des versions d'Android
+# visées par minSdk. Le bot ne change que le niveau de langage et l'outillage.
+#
+# Une fusion faite avec le jeton du workflow ne déclenche pas les autres
+# workflows : le workflow indiqué dans APRES_FUSION est donc lancé explicitement.
+#
+# Réglage requis : Settings > Actions > General > Workflow permissions >
+# « Allow GitHub Actions to create and approve pull requests ».
+
+on:
+  schedule:
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: migration-java
+  cancel-in-progress: false
+
+env:
+  # Module de l'application (dossier qui contient build.gradle et src/main/AndroidManifest.xml).
+  MODULE: app
+  # Commande de compilation et de tests, lancée à la racine du dépôt.
+  VERIFICATION: ./gradlew assembleDebug testDebugUnitTest --no-daemon --console=plain
+  # 'true' : ne suivre que les versions LTS (11, 17, 21, 25…), les seules que vise
+  # l'outillage Android ; 'false' : toutes les versions.
+  LTS_SEULEMENT: 'true'
+  # Workflow à lancer sur la branche principale après une fusion (vide : aucun).
+  APRES_FUSION: ''
+
+defaults:
+  run:
+    # bash -eo pipefail : sans pipefail, `commande | tee journal` masquerait un échec.
+    shell: bash
+
+jobs:
+  migrer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write # branche de migration et fusion
+      pull-requests: write # ouverture, fermeture et fusion de la pull request
+      actions: write # relance des workflows après la fusion
+    env:
+      PRINCIPALE: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Recherche de la prochaine version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Fonctions réutilisées par les étapes suivantes.
+          cat > "$RUNNER_TEMP/version.sh" <<'EOF'
+          # Version de Java de l'application (sourceCompatibility JavaVersion.VERSION_1_8, VERSION_17…).
+          majeure_gradle() {
+            cat "$MODULE"/build.gradle* 2>/dev/null \
+              | grep -oE 'sourceCompatibility[ =]*JavaVersion\.VERSION_[0-9_]+' | head -n 1 \
+              | sed -E 's/.*VERSION_//; s/^1_//'
+          }
+          # Version du plugin Android (bloc plugins ou classpath de buildscript).
+          agp_gradle() {
+            cat build.gradle* settings.gradle* 2>/dev/null \
+              | grep -oE "com\.android\.(application|library)['\"][ )]*version[ (]*['\"][^'\"]+|com\.android\.tools\.build:gradle:[^'\"]+" \
+              | grep -oE "[0-9][^'\"]*$" | head -n 1
+          }
+          # Version de Gradle du wrapper.
+          gradle_wrapper() {
+            grep -oE 'gradle-[0-9][^-]*-(bin|all)\.zip' gradle/wrapper/gradle-wrapper.properties \
+              | sed -E 's/^gradle-//; s/-(bin|all)\.zip$//'
+          }
+          EOF
+          . "$RUNNER_TEMP/version.sh"
+          majeure=$(majeure_gradle)
+          agp=$(agp_gradle)
+          gradle=$(gradle_wrapper)
+          if [ -z "$majeure" ] || [ -z "$agp" ] || [ -z "$gradle" ]; then
+            echo "::error::Version introuvable : Java '${majeure}', plugin Android '${agp}', Gradle '${gradle}'."
+            exit 1
+          fi
+          # Version complète fixée dans .java-version, si elle suit la version de l'application.
+          complete=""
+          if [ -f .java-version ]; then
+            complete=$(tr -d '[:space:]' < .java-version)
+            [ "${complete%%.*}" = "$majeure" ] || complete=""
+          fi
+          actuelle=${complete:-$majeure}
+
+          telecharger() { curl -fsSL --proto '=https' --retry 5 --retry-all-errors "$@"; }
+          # Dernières versions stables du plugin Android et de Gradle.
+          agp_dernier=$(telecharger https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/maven-metadata.xml \
+            | grep -oE '<version>[0-9]+\.[0-9]+\.[0-9]+</version>' | sed -E 's#</?version>##g' | sort -V | tail -n 1)
+          gradle_dernier=$(telecharger https://services.gradle.org/versions/current | jq -r .version)
+          # On ne redescend jamais une version.
+          plus_recent() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ] && echo "$1" || echo "$2"; }
+          agp_vise=$(plus_recent "$agp_dernier" "$agp")
+          gradle_vise=$(plus_recent "$gradle_dernier" "$gradle")
+          outillage_vise="plugin Android $agp_vise, Gradle $gradle_vise"
+
+          api=https://api.adoptium.net/v3
+          # Dernière version publiée (majeure.mineure.correctif) pour une version majeure.
+          derniere() {
+            telecharger "$api/assets/latest/$1/hotspot?architecture=x64&image_type=jdk&os=linux&vendor=eclipse" \
+              | jq -r 'map(.version) | max_by([.major, .minor, .security, (.patch // 0), (.build // 0)])
+                       | select(.) | "\(.major).\(.minor).\(.security)"'
+          }
+          champ=available_releases
+          [ "$LTS_SEULEMENT" = true ] && champ=available_lts_releases
+          majeures=$(telecharger "$api/info/available_releases" | jq -r ".${champ}[]" | sort -n)
+          echo "Java : $actuelle. Plugin Android : $agp (dernier : $agp_dernier). Gradle : $gradle (dernier : $gradle_dernier)."
+          echo "Versions majeures Temurin suivies : $(echo $majeures)."
+
+          # Une branche de migration existe : on attend, sauf si c'est un brouillon dont le
+          # dernier commit vient du bot et a été essayé avec un outillage plus ancien que
+          # celui disponible aujourd'hui (un commit fait à la main bloque ce nouvel essai).
+          en_attente() {
+            local branche=$1
+            git ls-remote --exit-code --heads origin "$branche" > /dev/null || return 1
+            git fetch -q --depth=1 origin "$branche"
+            local auteurs essaye pr
+            auteurs=$(git log -1 --format='%ae' FETCH_HEAD)
+            essaye=$(git log -1 --format='%B' FETCH_HEAD | sed -n 's/^Outillage : //p' | tail -n 1)
+            pr=$(gh pr list --head "$branche" --state open --json number,isDraft \
+              --jq '.[] | select(.isDraft) | .number' | head -n 1)
+            if [ -n "$pr" ] && [ -n "$essaye" ] && [ "$essaye" != "$outillage_vise" ] \
+                && [ "$auteurs" = '41898282+github-actions[bot]@users.noreply.github.com' ]; then
+              echo "Brouillon #$pr essayé avec « $essaye » : nouvel essai avec « $outillage_vise »."
+              gh pr close "$pr" --delete-branch \
+                --comment "Nouvel essai de la migration avec $outillage_vise."
+              return 1
+            fi
+            echo "La branche $branche existe déjà : migration en attente de relecture."
+            return 0
+          }
+
+          # 1. Version majeure suivante.
+          type="" cible=""
+          suivante=$(echo "$majeures" | awk -v m="$majeure" '$1 > m' | head -n 1)
+          if [ -n "$suivante" ]; then
+            branche="migration/java-$suivante"
+            if ! en_attente "$branche"; then
+              type=majeure
+              cible=$(derniere "$suivante")
+              if [ -z "$cible" ]; then
+                echo "::error::Aucun JDK Temurin $suivante publié pour Linux x64."
+                exit 1
+              fi
+            fi
+          fi
+
+          # 2. Sinon, dernier correctif de la version actuelle.
+          if [ -z "$type" ] && [ -n "$complete" ]; then
+            dernier=$(derniere "$majeure")
+            if [ -n "$dernier" ] && [ "$dernier" != "$complete" ] \
+                && [ "$(printf '%s\n%s\n' "$complete" "$dernier" | sort -V | tail -n 1)" = "$dernier" ]; then
+              branche="migration/java-$dernier"
+              if ! en_attente "$branche"; then
+                type=mineure
+                cible=$dernier
+              fi
+            fi
+          fi
+
+          if [ -z "$type" ]; then
+            echo "Pas de nouvelle version de Java à appliquer."
+            exit 0
+          fi
+          echo "Migration ($type) vers Java $cible."
+          {
+            echo "type=$type"
+            echo "actuelle=$actuelle"
+            echo "majeure_actuelle=$majeure"
+            echo "cible=$cible"
+            echo "majeure_cible=${cible%%.*}"
+            echo "branche=$branche"
+            echo "agp=$agp"
+            echo "gradle=$gradle"
+            echo "agp_vise=$agp_vise"
+            echo "gradle_vise=$gradle_vise"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        if: steps.version.outputs.type
+        with:
+          distribution: temurin
+          java-version: ${{ steps.version.outputs.cible }}
+
+      - name: Migration de Java
+        if: steps.version.outputs.type
+        env:
+          TYPE: ${{ steps.version.outputs.type }}
+          ACTUELLE: ${{ steps.version.outputs.actuelle }}
+          CIBLE: ${{ steps.version.outputs.cible }}
+          MAJEURE_CIBLE: ${{ steps.version.outputs.majeure_cible }}
+          BRANCHE: ${{ steps.version.outputs.branche }}
+          AGP: ${{ steps.version.outputs.agp }}
+          GRADLE: ${{ steps.version.outputs.gradle }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCHE"
+          # gradlew n'est pas exécutable dans le dépôt : on le rend exécutable sans committer ce changement.
+          git config core.fileMode false
+          chmod +x gradlew
+
+          if [ "$TYPE" = majeure ]; then
+            niveau="VERSION_$MAJEURE_CIBLE"
+            [ "$MAJEURE_CIBLE" = 8 ] && niveau=VERSION_1_8
+            sed -i -E "s/(source|target)Compatibility([ =]*)JavaVersion\.VERSION_[0-9_]+/\1Compatibility\2JavaVersion.$niveau/g" "$MODULE"/build.gradle*
+            [ -f README.md ] && sed -i -E "s/^(\| Langage \| Java )[0-9.]+( \|)/\1$MAJEURE_CIBLE\2/" README.md
+
+            # Garde-fou : l'application doit viser exactement la version majeure attendue.
+            . "$RUNNER_TEMP/version.sh"
+            obtenue=$(majeure_gradle)
+            if [ "$obtenue" != "$MAJEURE_CIBLE" ]; then
+              echo "::error::$MODULE/build.gradle vise Java ${obtenue:-inconnu} au lieu de $MAJEURE_CIBLE : migration abandonnée."
+              git diff --stat
+              exit 1
+            fi
+          fi
+          echo "$CIBLE" > .java-version
+
+          git add -A
+          git commit -q -F - <<EOF
+          Met à jour Java de $ACTUELLE à $CIBLE
+
+          Outillage : plugin Android $AGP, Gradle $GRADLE
+          EOF
+          git show --stat --format='%s' HEAD
+
+      - name: Compilation et tests
+        id: verif
+        if: steps.version.outputs.type
+        continue-on-error: true
+        run: |
+          if ! $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"; then
+            # Un téléchargement raté ne doit pas laisser une PR en brouillon : une seconde tentative.
+            if grep -qE 'Could not (resolve|download|GET|HEAD)|Connection reset|Read timed out|Connect timed out|Downloading .* failed' "$RUNNER_TEMP/verif.log"; then
+              echo "::warning::Échec réseau probable pendant la vérification : nouvelle tentative."
+              $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Mise à jour du plugin Android et de Gradle
+        id: outillage
+        if: >-
+          steps.version.outputs.type == 'majeure' && steps.verif.outcome == 'failure'
+          && (steps.version.outputs.agp != steps.version.outputs.agp_vise
+              || steps.version.outputs.gradle != steps.version.outputs.gradle_vise)
+        env:
+          AGP: ${{ steps.version.outputs.agp }}
+          GRADLE: ${{ steps.version.outputs.gradle }}
+          AGP_VISE: ${{ steps.version.outputs.agp_vise }}
+          GRADLE_VISE: ${{ steps.version.outputs.gradle_vise }}
+        run: |
+          cp "$RUNNER_TEMP/verif.log" "$RUNNER_TEMP/verif-java-seul.log"
+          echo "Échec avec le plugin Android $AGP et Gradle $GRADLE : passage au plugin Android $AGP_VISE et à Gradle $GRADLE_VISE."
+
+          # Plugin Android : bloc plugins, classpath de buildscript ou catalogue de versions.
+          for f in build.gradle* settings.gradle*; do
+            [ -f "$f" ] || continue
+            sed -i -E \
+              -e "s/(com\.android\.(application|library|test|dynamic-feature)['\"][ )]*version[ (]*['\"])[^'\"]+/\1$AGP_VISE/g" \
+              -e "s/(com\.android\.tools\.build:gradle:)[^'\"]+/\1$AGP_VISE/g" "$f"
+          done
+          if [ -f gradle/libs.versions.toml ]; then
+            sed -i -E "s/^((agp|androidGradlePlugin|android-gradle-plugin)[[:space:]]*=[[:space:]]*\")[^\"]+/\1$AGP_VISE/" gradle/libs.versions.toml
+          fi
+
+          # Gradle : adresse de la distribution et somme de contrôle éventuelle.
+          props=gradle/wrapper/gradle-wrapper.properties
+          sed -i -E "s#(distributionUrl=.*/gradle-)[^-]+(-(bin|all)\.zip)#\1$GRADLE_VISE\2#" "$props"
+          if grep -q '^distributionSha256Sum=' "$props"; then
+            zip=$(grep -oE 'gradle-[^/]+-(bin|all)\.zip' "$props")
+            somme=$(curl -fsSL --proto '=https' --retry 5 --retry-all-errors "https://services.gradle.org/distributions/$zip.sha256")
+            sed -i -E "s/^distributionSha256Sum=.*/distributionSha256Sum=$somme/" "$props"
+          fi
+
+          # Plugin Android 8 et plus : namespace dans build.gradle, plus d'attribut package dans le manifeste.
+          if [ "${AGP_VISE%%.*}" -ge 8 ]; then
+            for manifeste in */src/main/AndroidManifest.xml; do
+              [ -f "$manifeste" ] || continue
+              module=${manifeste%%/*}
+              script=$(ls "$module"/build.gradle* 2>/dev/null | head -n 1)
+              paquet=$(grep -oE 'package="[^"]+"' "$manifeste" | head -n 1 | cut -d'"' -f2)
+              [ -n "$script" ] && [ -n "$paquet" ] || continue
+              if ! grep -qE '^[[:space:]]*namespace[[:space:]=]' "$script"; then
+                if [[ "$script" == *.kts ]]; then ligne="    namespace = \"$paquet\""; else ligne="    namespace '$paquet'"; fi
+                sed -i -E "0,/^android[[:space:]]*\{/s//&\n$ligne/" "$script"
+              fi
+              # -z : l'attribut est souvent seul sur sa ligne, on retire aussi le retour à la ligne qui le précède.
+              sed -i -z -E 's/[[:space:]]+package="[^"]*"//' "$manifeste"
+            done
+          fi
+
+          # Gradle 8 et 9 : tâche clean du modèle Android Studio et buildDir obsolète.
+          for f in build.gradle*; do
+            [ -f "$f" ] || continue
+            sed -i -E \
+              -e "s/^task clean\(type: Delete\)/tasks.register('clean', Delete)/" \
+              -e 's/rootProject\.buildDir/rootProject.layout.buildDirectory/g' "$f"
+          done
+
+          git add -A
+          git commit -q -F - <<EOF
+          Met à jour le plugin Android de $AGP à $AGP_VISE et Gradle de $GRADLE à $GRADLE_VISE
+
+          Outillage : plugin Android $AGP_VISE, Gradle $GRADLE_VISE
+          EOF
+          git show --stat --format='%s' HEAD
+
+      - name: Compilation et tests avec le nouvel outillage
+        id: verif_outillage
+        if: steps.outillage.outcome == 'success'
+        continue-on-error: true
+        run: |
+          if ! $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"; then
+            if grep -qE 'Could not (resolve|download|GET|HEAD)|Connection reset|Read timed out|Connect timed out|Downloading .* failed' "$RUNNER_TEMP/verif.log"; then
+              echo "::warning::Échec réseau probable pendant la vérification : nouvelle tentative."
+              $VERIFICATION 2>&1 | tee "$RUNNER_TEMP/verif.log"
+            else
+              exit 1
+            fi
+          fi
+
+      - name: Ouverture de la pull request
+        id: pr
+        if: steps.version.outputs.type
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TYPE: ${{ steps.version.outputs.type }}
+          ACTUELLE: ${{ steps.version.outputs.actuelle }}
+          CIBLE: ${{ steps.version.outputs.cible }}
+          MAJEURE_CIBLE: ${{ steps.version.outputs.majeure_cible }}
+          BRANCHE: ${{ steps.version.outputs.branche }}
+          AGP: ${{ steps.version.outputs.agp }}
+          GRADLE: ${{ steps.version.outputs.gradle }}
+          AGP_VISE: ${{ steps.version.outputs.agp_vise }}
+          GRADLE_VISE: ${{ steps.version.outputs.gradle_vise }}
+          OUTILLAGE: ${{ steps.outillage.outcome }}
+          VERIF: ${{ steps.outillage.outcome == 'success' && steps.verif_outillage.outcome || steps.verif.outcome }}
+          JOURNAL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git push -u origin "$BRANCHE"
+
+          titre="Met à jour Java de $ACTUELLE à $CIBLE"
+          [ "$OUTILLAGE" = success ] && titre="$titre (plugin Android $AGP_VISE, Gradle $GRADLE_VISE)"
+
+          corps="$RUNNER_TEMP/corps.md"
+          {
+            if [ "$TYPE" = majeure ]; then
+              echo "Migration automatique (version majeure) de Java $ACTUELLE vers Java $CIBLE (Eclipse Temurin) :"
+              echo "\`sourceCompatibility\` et \`targetCompatibility\` passent à Java $MAJEURE_CIBLE."
+              if [ "$OUTILLAGE" = success ]; then
+                echo
+                echo "L'application ne compilait pas avec Java $MAJEURE_CIBLE, le plugin Android $AGP et Gradle $GRADLE :"
+                echo "le bot a monté le plugin Android à $AGP_VISE et Gradle à $GRADLE_VISE."
+              fi
+            else
+              echo "Migration automatique (correctif) de Java $ACTUELLE vers Java $CIBLE (Eclipse Temurin) : seul \`.java-version\` change."
+            fi
+            echo
+            if [ "$VERIF" = success ]; then
+              echo "✅ Compilation et tests réussis sur le nouveau JDK (\`$VERIFICATION\`) :"
+              echo "le bot fusionne cette PR."
+            else
+              echo "❌ Compilation ou tests en échec sur le nouveau JDK (\`$VERIFICATION\`) :"
+              echo "la PR est en brouillon, la migration demande des retouches à la main."
+              echo "Si une nouvelle version du plugin Android ou de Gradle sort, le bot refera l'essai tout seul,"
+              echo "tant que le dernier commit de cette branche vient de lui."
+              echo
+              echo '<details><summary>Fin du journal</summary>'
+              echo
+              echo '```'
+              tail -n 80 "$RUNNER_TEMP/verif.log"
+              echo '```'
+              echo
+              echo '</details>'
+            fi
+            echo
+            echo "### Modifications"
+            echo
+            echo '```'
+            git diff --stat "$GITHUB_SHA" HEAD
+            echo '```'
+            echo
+            echo "### À vérifier"
+            echo
+            echo "- L'application sur un appareil ou un émulateur : le bot ne fait que compiler et lancer les tests unitaires."
+            if [ "$TYPE" = majeure ]; then
+              echo "- Un JDK $MAJEURE_CIBLE pour Gradle dans Android Studio (Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JDK)."
+            fi
+            if [ "$OUTILLAGE" = success ]; then
+              echo "- Une version d'Android Studio qui accepte le plugin Android $AGP_VISE."
+            fi
+            echo
+            echo "[Journal de la migration]($JOURNAL)"
+          } > "$corps"
+
+          brouillon=()
+          [ "$VERIF" = success ] || brouillon=(--draft)
+          url=$(gh pr create --base "$PRINCIPALE" --head "$BRANCHE" \
+            --title "$titre" --body-file "$corps" "${brouillon[@]}")
+          echo "$url"
+          {
+            echo "numero=${url##*/}"
+            echo "titre=$titre"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fusion et migration suivante
+        if: >-
+          steps.version.outputs.type
+          && (steps.outillage.outcome == 'success' && steps.verif_outillage.outcome || steps.verif.outcome) == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCHE: ${{ steps.version.outputs.branche }}
+          NUMERO: ${{ steps.pr.outputs.numero }}
+          TITRE: ${{ steps.pr.outputs.titre }}
+        run: |
+          # Squash titré comme la PR, comme les fusions faites à la main.
+          # Échoue sans rien casser si la branche principale a bougé et entre en
+          # conflit : la PR reste alors ouverte.
+          gh pr merge "$NUMERO" --squash \
+            --subject "$TITRE (#$NUMERO)" --body "" \
+            --match-head-commit "$(git rev-parse HEAD)"
+          git push origin --delete "$BRANCHE"
+          echo "PR fusionnée, branche $BRANCHE supprimée."
+          if [ -n "$APRES_FUSION" ]; then
+            gh workflow run "$APRES_FUSION" --ref "$PRINCIPALE"
+            echo "Workflow $APRES_FUSION lancé sur $PRINCIPALE."
+          fi
+          # Étape suivante (11 -> 17 -> 21…) sans attendre lundi prochain.
+          gh workflow run migration-java.yml --ref "$PRINCIPALE"
+          echo "Recherche de la version suivante lancée."
